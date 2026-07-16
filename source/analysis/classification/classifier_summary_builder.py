@@ -20,15 +20,45 @@ class SleepWakeClassifierSummaryBuilder(object):
         return ClassifierSummary(attributed_classifier, performance_dictionary)
 
     @staticmethod
+    def build_leave_one_out(attributed_classifier: AttributedClassifier,
+                            feature_sets: [[FeatureType]]) -> ClassifierSummary:
+        """
+        Leave-one-subject-out (LOSO) cross-validation.
+        Each fold withholds exactly one subject for testing.
+        Works with any N subjects; no age/stratification variable needed.
+        """
+        subject_dictionary = SubjectBuilder.get_subject_dictionary()
+        subject_ids = list(subject_dictionary.keys())
+        print(f'Running LOSO CV across {len(subject_ids)} subjects...')
+
+        # TrainTestSplitter.leave_one_out already implemented for exactly this case
+        data_splits = TrainTestSplitter.leave_one_out(subject_ids)
+
+        return SleepWakeClassifierSummaryBuilder.run_feature_sets(
+            data_splits, subject_dictionary, attributed_classifier, feature_sets
+        )
+
+    @staticmethod
     def build_leave_multiple_out(attributed_classifier: AttributedClassifier,
                                  feature_sets: [[FeatureType]], kfold: int) -> ClassifierSummary:
+        """
+        k-fold cross-validation (kfold groups of subjects).
+        Uses random stratification — does NOT require age feature.
+        For true LOSO call build_leave_one_out() instead.
+        """
         subject_dictionary = SubjectBuilder.get_subject_dictionary()
+        subject_ids = list(subject_dictionary.keys())
+        print(f'Running {kfold}-fold CV across {len(subject_ids)} subjects...')
 
-        data_splits = TrainTestSplitter.by_number_age(subject_dictionary, kfold)
+        # by_number splits into ceil(N/test_index) folds where each test set
+        # has test_index subjects. To get kfold folds, test_index = N // kfold.
+        import math
+        test_index = max(1, math.ceil(len(subject_ids) / kfold))
+        data_splits = TrainTestSplitter.by_number(subject_ids, test_index)
 
-        return SleepWakeClassifierSummaryBuilder.run_feature_sets(data_splits, subject_dictionary,
-                                                                  attributed_classifier,
-                                                                  feature_sets)
+        return SleepWakeClassifierSummaryBuilder.run_feature_sets(
+            data_splits, subject_dictionary, attributed_classifier, feature_sets
+        )
 
 
 class MultiClassClassifierSummaryBuilder(object):
@@ -45,12 +75,24 @@ class MultiClassClassifierSummaryBuilder(object):
         return ClassifierSummary(attributed_classifier, performance_dictionary)
 
     @staticmethod
+    def build_leave_one_out(attributed_classifier: AttributedClassifier,
+                            feature_sets: [[FeatureType]]) -> ClassifierSummary:
+        subject_dictionary = SubjectBuilder.get_subject_dictionary()
+        subject_ids = list(subject_dictionary.keys())
+        print(f'Running LOSO CV across {len(subject_ids)} subjects...')
+        data_splits = TrainTestSplitter.leave_one_out(subject_ids)
+        return MultiClassClassifierSummaryBuilder.run_feature_sets(
+            data_splits, subject_dictionary, attributed_classifier, feature_sets
+        )
+
+    @staticmethod
     def build_leave_multiple_out(attributed_classifier: AttributedClassifier,
                                  feature_sets: [[FeatureType]], kfold: int) -> ClassifierSummary:
         subject_dictionary = SubjectBuilder.get_subject_dictionary()
-
-        data_splits = TrainTestSplitter.by_number_age(subject_dictionary, kfold)
-
-        return MultiClassClassifierSummaryBuilder.run_feature_sets(data_splits, subject_dictionary,
-                                                                   attributed_classifier,
-                                                                   feature_sets)
+        subject_ids = list(subject_dictionary.keys())
+        import math
+        test_index = max(1, math.ceil(len(subject_ids) / kfold))
+        data_splits = TrainTestSplitter.by_number(subject_ids, test_index)
+        return MultiClassClassifierSummaryBuilder.run_feature_sets(
+            data_splits, subject_dictionary, attributed_classifier, feature_sets
+        )

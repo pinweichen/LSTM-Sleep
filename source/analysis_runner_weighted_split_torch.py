@@ -207,10 +207,75 @@ def save_predictions(classifier_summary: ClassifierSummary, output_dir: str):
         elif os.path.exists(imp_csv):
             print(f'  Feature importance → {imp_csv} (no new folds; existing file unchanged)')
 
+        # ── Best hyperparameters per fold CSV ────────────────────────────────
+        hp_rows = []
+        for performance in raw_performances:
+            if performance.best_hyperparams:
+                n_subjects = len(performance.true_labels)
+                for i in range(n_subjects):
+                    subject_id = performance.subject[i] if performance.subject is not None else f'subject_{i}'
+                    row = {'subject': subject_id}
+                    row.update(performance.best_hyperparams)
+                    hp_rows.append(row)
+
+        hp_csv = os.path.join(base_path, 'best_hyperparameters.csv')
+        if hp_rows:
+            new_hp_df = pd.DataFrame(hp_rows)
+
+            # Merge with existing rows from a prior partial run
+            if os.path.exists(hp_csv):
+                existing = pd.read_csv(hp_csv)
+                new_subjects = new_hp_df['subject'].unique()
+                existing = existing[~existing['subject'].isin(new_subjects)]
+                new_hp_df = pd.concat([existing, new_hp_df], ignore_index=True)
+
+            new_hp_df.to_csv(hp_csv, index=False)
+            print(f'  Best hyperparameters → {hp_csv}')
+        elif os.path.exists(hp_csv):
+            print(f'  Best hyperparameters → {hp_csv} (no new folds; existing file unchanged)')
+
+        # ── Frequency attention weights per fold CSV ─────────────────────────
+        # Columns: subject, hz_1, hz_2, ..., hz_30
+        # Each row is one fold's mean attention weight per frequency bin.
+        attn_rows = []
+        for performance in raw_performances:
+            if performance.attention_weights is not None:
+                n_subjects = len(performance.true_labels)
+                for i in range(n_subjects):
+                    subject_id = performance.subject[i] if performance.subject is not None else f'subject_{i}'
+                    row = {'subject': subject_id}
+                    for hz_idx, w in enumerate(performance.attention_weights):
+                        row[f'hz_{hz_idx + 1}'] = float(np.round(w, 6))
+                    attn_rows.append(row)
+
+        attn_csv = os.path.join(base_path, 'frequency_attention_weights.csv')
+        if attn_rows:
+            new_attn_df = pd.DataFrame(attn_rows)
+
+            # Merge with existing rows from a prior partial run
+            if os.path.exists(attn_csv):
+                existing = pd.read_csv(attn_csv)
+                existing = existing[existing['subject'] != '__mean__']
+                new_subjects = new_attn_df['subject'].unique()
+                existing = existing[~existing['subject'].isin(new_subjects)]
+                new_attn_df = pd.concat([existing, new_attn_df], ignore_index=True)
+
+            # Compute mean attention across all folds
+            hz_cols = [c for c in new_attn_df.columns if c.startswith('hz_')]
+            mean_row = {'subject': '__mean__'}
+            for col in hz_cols:
+                mean_row[col] = float(np.round(new_attn_df[col].mean(), 6))
+            mean_df = pd.DataFrame([mean_row])
+            attn_df = pd.concat([new_attn_df, mean_df], ignore_index=True)
+            attn_df.to_csv(attn_csv, index=False)
+            print(f'  Freq attention weights → {attn_csv}')
+        elif os.path.exists(attn_csv):
+            print(f'  Freq attention weights → {attn_csv} (no new folds; existing file unchanged)')
+
 
 def train(feature_sets, output_dir, class_num=2, loso=True):
     """
-    Train the LocalGlobalLSTM.
+    Train the LocalGlobalLSTM with fold-level skip logic.
 
     If a fold's prediction CSV already exists on disk (from a prior interrupted
     run), that fold is loaded from disk rather than re-trained.  This allows a
@@ -225,7 +290,7 @@ def train(feature_sets, output_dir, class_num=2, loso=True):
     class_num : int
         2 = binary Wake/Sleep  (default for AGV pipeline).
     loso : bool
-        True  → leave-one-subject-out CV  (default).
+        True  → leave-one-subject-out CV  (recommended; default).
         False → 10-fold CV.
     """
     print(f'class_num={class_num}  loso={loso}')
@@ -239,17 +304,12 @@ def train(feature_sets, output_dir, class_num=2, loso=True):
     os.makedirs(pred_dir,  exist_ok=True)
     os.makedirs(model_dir, exist_ok=True)
 
-    # NOTE: attributed_classifier is intentionally created inside the fold loop below.
-    # Each fold must start from freshly initialised weights. If a single model
-    # instance were shared across folds its weights would carry over from fold N
-    # into fold N+1, causing every fold after the first to plateau on epoch 1.
+    # NOTE: The model is now created inside the inner CV loop (classifier_service)
+    # because hyperparameters (lr, dropout) are tuned per fold via
+    # 5-fold grid search. A placeholder attributed_classifier is created per fold
+    # with a dummy model; the real model is built inside the grid search.
     classifier_name = 'LocalGlobalLSTM'
-    classifier_kwargs = dict(
-        feature_dim=len(feature_sets[0]),  # 4 for AGV (x,y,z,vm)
-        local_steps=30,
-        n_class=class_num,
-    )
-    print(f'Running {classifier_name}...')
+    print(f'Running {classifier_name} with nested CV (LOSO outer, 5-fold grid search inner)...')
 
     subject_dictionary = SubjectBuilder.get_subject_dictionary()
     subject_ids = list(subject_dictionary.keys())
@@ -261,6 +321,14 @@ def train(feature_sets, output_dir, class_num=2, loso=True):
         test_index = max(1, math.ceil(len(subject_ids) / 10))
         data_splits = TrainTestSplitter.by_number(subject_ids, test_index)
         print(f'10-fold CV across {len(subject_ids)} subjects ({len(data_splits)} folds)')
+
+    # Placeholder attributed_classifier — the actual model is built inside
+    # classifier_service's 5-fold grid search.  Defined once before the loop
+    # so it is always in scope for ClassifierSummary after the loop.
+    attributed_classifier = AttributedClassifier(
+        name=classifier_name,
+        classifier=None,
+    )
 
     raw_performances = []
     n_skipped = 0
@@ -285,14 +353,6 @@ def train(feature_sets, output_dir, class_num=2, loso=True):
             raw_performances.append(perf)
             n_skipped += 1
             continue
-
-        # ── Fresh model for this fold ──────────────────────────────────────────
-        # A new LocalGlobalLSTM is instantiated each fold so weights are always
-        # randomly initialised — never contaminated by a previous fold's training.
-        attributed_classifier = AttributedClassifier(
-            name=classifier_name,
-            classifier=LocalGlobalLSTM(**classifier_kwargs),
-        )
 
         # ── Run this fold ─────────────────────────────────────────────────────
         print(f'  Fold {fold_idx + 1}/{len(data_splits)} '
