@@ -42,12 +42,7 @@ class MotionFFTService(object):
 
     @staticmethod
     def build_motion_vmfft(subject_id, data, frequencies, symbol=''):
-        from rpy2.robjects.conversion import localconverter
-        from rpy2.robjects import pandas2ri, numpy2ri
-        from rpy2.robjects.packages import importr
-        import rpy2.robjects as ro
-        from rpy2.robjects import globalenv
-        importr('signal')
+        from scipy.signal import spectrogram
         fs = 100
         time = np.arange(np.amin(data[:, 0]), np.amax(data[:, 0]), 1.0 / fs)
         vm_data = np.interp(time, data[:, 0], data[:, 4])
@@ -55,27 +50,21 @@ class MotionFFTService(object):
 
         vm_df['time_index'] = pd.to_datetime(vm_df['time_index'], unit='s', origin='unix')
         vm_df.set_index('time_index', inplace=True)
-        dfs = [group for _, group in vm_df.resample('30S')]
+        dfs = [group for _, group in vm_df.resample('30s')]
         output = []
 
         for i in range(len(dfs)):
-            with localconverter(ro.default_converter + pandas2ri.converter + numpy2ri.converter):
-                vm_win = ro.conversion.py2rpy(dfs[i].iloc[:, 1])
+            vm_win = dfs[i].iloc[:, 1].values
             if len(vm_win) < 1500:
                 continue
-            globalenv['vm'] = vm_win
-            globalenv['Fs'] = fs
-            rscript = '''
-              library('signal')
-              s = specgram(vm, n=Fs, Fs=Fs)
-              S = abs(s$S)
-              f = S / max(S)
-              freq = s$f
-              f = rowSums(f) / ncol(f)
-            '''
-            ro.r(rscript)
+            # Replicate R's specgram(vm, n=Fs, Fs=Fs): NFFT=fs, noverlap=default
+            f_bins, _, Sxx = spectrogram(vm_win, fs=fs, nperseg=fs,
+                                         noverlap=fs // 2, nfft=fs)
+            S = np.abs(Sxx)
+            S_norm = S / S.max()
+            f_avg = S_norm.mean(axis=1)  # average across time windows
             cur_time = dfs[i].iloc[0, 0]
-            out_feature = np.array(globalenv['f'])[[fre - 1 for fre in frequencies]]
+            out_feature = f_avg[[fre - 1 for fre in frequencies]]
             output.append([cur_time, *out_feature])
 
         motion_fft_output_path = MotionFFTService.get_cropped_vmfft_file_path(subject_id, symbol)
@@ -109,12 +98,7 @@ class MotionFFTService(object):
 
     @staticmethod
     def build_motion_direction_fft(subject_id, data, direction, frequencies, symbol=''):
-        from rpy2.robjects.conversion import localconverter
-        from rpy2.robjects import pandas2ri, numpy2ri
-        from rpy2.robjects.packages import importr
-        import rpy2.robjects as ro
-        from rpy2.robjects import globalenv
-        importr('signal')
+        from scipy.signal import spectrogram
         dir2index = {'x': 1, 'y': 2, 'z': 3}
         ind = dir2index[direction]
         fs = 100
@@ -123,26 +107,20 @@ class MotionFFTService(object):
         x = pd.DataFrame({"time": time, "time_index": time, direction: dir_data})
         x['time_index'] = pd.to_datetime(x['time_index'], unit='s', origin='unix')
         x.set_index('time_index', inplace=True)
-        dfs = [group for _, group in x.resample('30S')]
+        dfs = [group for _, group in x.resample('30s')]
         output = []
         for i in range(len(dfs)):
-            with localconverter(ro.default_converter + pandas2ri.converter + numpy2ri.converter):
-                x_r_win = ro.conversion.py2rpy(dfs[i].iloc[:, 1])
-            if len(x_r_win) < 1500:
+            x_win = dfs[i].iloc[:, 1].values
+            if len(x_win) < 1500:
                 continue
-            globalenv['x_r_win'] = x_r_win
-            globalenv['Fs'] = fs
-            rscript = '''
-              library('signal')
-              s = specgram(x_r_win, n=Fs, Fs=Fs)
-              S = abs(s$S)
-              f = S / max(S)
-              freq = s$f
-              f = rowSums(f) / ncol(f)
-            '''
-            ro.r(rscript)
+            # Replicate R's specgram(x, n=Fs, Fs=Fs): NFFT=fs, noverlap=default
+            f_bins, _, Sxx = spectrogram(x_win, fs=fs, nperseg=fs,
+                                          noverlap=fs // 2, nfft=fs)
+            S = np.abs(Sxx)
+            S_norm = S / S.max()
+            f_avg = S_norm.mean(axis=1)  # average across time windows
             cur_time = dfs[i].iloc[0, 0]
-            out_feature = np.array(globalenv['f'])[[fre - 1 for fre in frequencies]]
+            out_feature = f_avg[[fre - 1 for fre in frequencies]]
             output.append([cur_time, *out_feature])
 
         motion_fft_output_path = MotionFFTService.get_cropped_dir_fft_file_path(subject_id, direction, symbol)
